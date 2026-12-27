@@ -85,6 +85,10 @@ GEAR_SLEEP = "0B"
 # sends the level as a two-digit hex string, e.g. "01","02","03"...
 PRESET_AUTO = "auto"
 PRESET_SLEEP = "sleep"
+# Shown/selected whenever wind speed is set manually (not via Auto/Sleep).
+# Being a real, distinct entry in preset_modes (not an empty/None state)
+# makes HA's UI reliably show Auto as unselected and re-clickable.
+PRESET_MANUAL = "manual"
 
 
 def md5_upper(s: str) -> str:
@@ -265,7 +269,7 @@ class Purifier:
                     self.state["preset_mode"] = "sleep"
                     self.state["percentage"] = None
                 else:
-                    self.state["preset_mode"] = None
+                    self.state["preset_mode"] = PRESET_MANUAL
                     self.state["percentage"] = gear
             except Exception as e:  # noqa: BLE001
                 log.debug("could not parse gear byte from %r: %s", content, e)
@@ -400,7 +404,7 @@ class Bridge:
             "payload_off": "OFF",
             "preset_mode_state_topic": f"{base}/preset/state",
             "preset_mode_command_topic": f"{base}/set/preset",
-            "preset_modes": [PRESET_AUTO, PRESET_SLEEP],
+            "preset_modes": [PRESET_AUTO, PRESET_SLEEP, PRESET_MANUAL],
             "percentage_command_topic": f"{base}/set/percentage",
             "percentage_state_topic": f"{base}/percentage/state",
             "speed_range_min": 1,
@@ -462,13 +466,12 @@ class Bridge:
                     "ai_sleep", "ai_light", "child_lock"):
             if s[key] is not None:
                 self.ha.publish(f"{base}/{key}/state", s[key], retain=True)
-        # Always publish this (even when None), so HA's UI actually clears
-        # the "Auto"/"Sleep" chip when switching to a manual speed -
-        # otherwise HA thinks that preset is still active and ignores a
-        # later click on the same (still-highlighted) chip.
+        # Always publish this, so HA's UI actually shows "Manual" instead
+        # of a stale "Auto"/"Sleep" highlight when switching to a manual
+        # speed - otherwise HA thinks that old preset is still active and
+        # ignores a later click on the same (still-highlighted) chip.
         self.ha.publish(f"{base}/preset/state",
-                         s["preset_mode"] if s["preset_mode"] is not None else "",
-                         retain=True)
+                         s["preset_mode"] or PRESET_MANUAL, retain=True)
         # percentage/state must always get something concrete: HA's MQTT
         # fan needs a value in range even while on a preset, so fall back
         # to 0 rather than leaving the slider stuck on a stale number.
@@ -496,6 +499,14 @@ class Bridge:
             }
             self._publish_cloud_command(p, TOPIC_SWITCH, body)
         elif what == "preset":
+            if value == PRESET_MANUAL:
+                # "Manual" is just a status label shown while on a manual
+                # speed - it isn't itself a command the device understands
+                # (there's no single speed implied), so there's nothing to
+                # send. Re-publish current state so the UI doesn't get
+                # stuck showing it as a pending selection.
+                self._publish_ha_state(p)
+                return
             code = GEAR_AUTO if value == PRESET_AUTO else GEAR_SLEEP
             body = {
                 "deviceNo": p.device_no, "language": "en", "openId": p.factory_id,
@@ -544,7 +555,7 @@ class Bridge:
                 "order": "sendSpeed", "paramCode": f"{level:02X}", "productId": p.product_id,
             }
             self._publish_cloud_command(p, TOPIC_CHANGE_GEAR, body)
-            p.state["preset_mode"] = None
+            p.state["preset_mode"] = PRESET_MANUAL
             p.state["percentage"] = level
             self._publish_ha_state(p)
         elif what == "speed":
