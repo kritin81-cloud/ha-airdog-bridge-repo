@@ -125,15 +125,27 @@ class AirdogAccount:
         log.info("Logged in. userId=%s userNo=%s", self.user_id, self.user_no)
 
     def get_devices(self):
-        # The app builds this URL as:
-        #   USERDEVICE_URL + "/appId/A0I000I000I00100/token/" + token
-        # and sends the *userNo* (not the numeric login id) as "userId" in
-        # the JSON body. Both quirks are taken straight from the app's code.
         url = f"{USERDEVICE_URL}/appId/A0I000I000I00100/token/{self.token}"
         body = {"userId": self.user_no}
         r = requests.post(url, json=body, timeout=15)
         r.raise_for_status()
+        data = r.json()
+        log.info("Raw device list response: %s", data)
 
+        devices = data.get("data")
+        if devices is None:
+            for key in ("list", "rows", "content", "records", "items"):
+                if isinstance(data.get(key), list):
+                    devices = data[key]
+                    break
+        if isinstance(devices, dict):
+            for key in ("list", "rows", "content", "records", "items"):
+                if isinstance(devices.get(key), list):
+                    devices = devices[key]
+                    break
+        if not isinstance(devices, list):
+            devices = []
+        return devices
 
 class Purifier:
     def __init__(self, raw: dict, account: AirdogAccount):
