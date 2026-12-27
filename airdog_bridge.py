@@ -457,15 +457,18 @@ class Bridge:
             self._publish_cloud_command(p, TOPIC_CHANGE_GEAR, body)
         elif what in ("ai_sleep", "ai_light", "child_lock"):
             turn_on = (value == "ON")
-            order = {
-                "ai_sleep": "sendSmartSleep",
-                "ai_light": "sendLighting",
-                "child_lock": "sendChildrenLock",
-            }[what]
             param_code = p.build_smart_paramcode(what, turn_on)
+            # NOTE: the app hardcodes order="sendChildrenLock" for ALL THREE
+            # of these toggles (sleep/light/lock) - it's apparently a
+            # copy-paste leftover in the original app. The device tells
+            # what actually changed purely from the paramCode bits, not
+            # from "order". Sending "sendSmartSleep"/"sendLighting" here
+            # (matching the button's real meaning) gets silently ignored
+            # by the device - only the literal string below is accepted.
             body = {
                 "deviceNo": p.device_no, "language": "en", "openId": p.factory_id,
-                "order": order, "paramCode": param_code, "productId": p.product_id,
+                "order": "sendChildrenLock", "paramCode": param_code,
+                "productId": p.product_id,
             }
             self._publish_cloud_command(p, TOPIC_SWITCH, body)
             # Update our local bit state + HA right away; the device's own
