@@ -462,8 +462,13 @@ class Bridge:
                     "ai_sleep", "ai_light", "child_lock"):
             if s[key] is not None:
                 self.ha.publish(f"{base}/{key}/state", s[key], retain=True)
-        if s["preset_mode"] is not None:
-            self.ha.publish(f"{base}/preset/state", s["preset_mode"], retain=True)
+        # Always publish this (even when None), so HA's UI actually clears
+        # the "Auto"/"Sleep" chip when switching to a manual speed -
+        # otherwise HA thinks that preset is still active and ignores a
+        # later click on the same (still-highlighted) chip.
+        self.ha.publish(f"{base}/preset/state",
+                         s["preset_mode"] if s["preset_mode"] is not None else "",
+                         retain=True)
         # percentage/state must always get something concrete: HA's MQTT
         # fan needs a value in range even while on a preset, so fall back
         # to 0 rather than leaving the slider stuck on a stale number.
