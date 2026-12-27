@@ -26,6 +26,7 @@ import logging
 import os
 import threading
 import time
+import re
 
 import requests
 import paho.mqtt.client as mqtt
@@ -155,7 +156,8 @@ class Purifier:
         self.name = raw.get("deviceName") or f"Airdog {self.device_no}"
         self.product_id = raw.get("productId", "")
         self.factory_id = raw.get("factoryId", "")
-        self.unique_id = f"airdog_{self.device_no}"
+        safe_device_no = re.sub(r"[^a-zA-Z0-9_-]", "_", self.device_no)
+        self.unique_id = f"airdog_{safe_device_no}"
 
         self.state = {
             "power": None,       # "ON"/"OFF"
