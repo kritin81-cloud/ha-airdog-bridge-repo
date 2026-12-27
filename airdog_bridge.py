@@ -24,9 +24,9 @@ import hashlib
 import json
 import logging
 import os
+import re
 import threading
 import time
-import re
 
 import requests
 import paho.mqtt.client as mqtt
@@ -126,11 +126,18 @@ class AirdogAccount:
         log.info("Logged in. userId=%s userNo=%s", self.user_id, self.user_no)
 
     def get_devices(self):
+        # The app builds this URL as:
+        #   USERDEVICE_URL + "/appId/A0I000I000I00100/token/" + token
+        # and sends the *userNo* (not the numeric login id) as "userId" in
+        # the JSON body. Both quirks are taken straight from the app's code.
         url = f"{USERDEVICE_URL}/appId/A0I000I000I00100/token/{self.token}"
         body = {"userId": self.user_no}
         r = requests.post(url, json=body, timeout=15)
         r.raise_for_status()
         data = r.json()
+        # Logged at INFO (not debug) on purpose: the exact shape of this
+        # response is reverse-engineered and may vary. Check this log line
+        # if device discovery ever breaks.
         log.info("Raw device list response: %s", data)
 
         devices = data.get("data")
@@ -148,6 +155,7 @@ class AirdogAccount:
             devices = []
         return devices
 
+
 class Purifier:
     def __init__(self, raw: dict, account: AirdogAccount):
         self.raw = raw
@@ -156,8 +164,20 @@ class Purifier:
         self.name = raw.get("deviceName") or f"Airdog {self.device_no}"
         self.product_id = raw.get("productId", "")
         self.factory_id = raw.get("factoryId", "")
+        # MQTT discovery topics only allow [a-zA-Z0-9_-], but deviceNo is
+        # often a MAC address like "D0:BA:E4:BB:83:95" - sanitize it for use
+        # in topic/unique_id strings. The *cloud* topics (TOPIC_SEND_PM etc.)
+        # still use the raw self.device_no, unaffected by this.
         safe_device_no = re.sub(r"[^a-zA-Z0-9_-]", "_", self.device_no)
         self.unique_id = f"airdog_{safe_device_no}"
+
+        # Current on/off bits for the 3 toggles packed into contentData
+        # byte[4] (see apply_mqtt_payload). Needed because sending a new
+        # paramCode requires specifying the state of *all three* bits at
+        # once, not just the one being changed.
+        self.ai_light_state = 0
+        self.ai_sleep_state = 0
+        self.lock_state = 0
 
         self.state = {
             "power": None,       # "ON"/"OFF"
@@ -167,7 +187,25 @@ class Purifier:
             "humidity": None,
             "formaldehyde": None,
             "battery": None,
+            "ai_sleep": None,    # "ON"/"OFF" - Intelligent/Smart Sleep
+            "ai_light": None,    # "ON"/"OFF" - night light
+            "child_lock": None,  # "ON"/"OFF"
         }
+
+    def build_smart_paramcode(self, which: str, turn_on: bool):
+        """Reproduces PurifierControlActivity.getSmartCtrOpt(order):
+        contentData byte[4]'s 4-bit value is (light<<2 | sleep<<1 | lock),
+        and the app sends it back as "0" + one hex digit.
+        """
+        light, sleep, lock = self.ai_light_state, self.ai_sleep_state, self.lock_state
+        if which == "ai_light":
+            light = 1 if turn_on else 0
+        elif which == "ai_sleep":
+            sleep = 1 if turn_on else 0
+        elif which == "child_lock":
+            lock = 1 if turn_on else 0
+        value = (light << 2) | (sleep << 1) | lock
+        return f"0{value:x}"
 
     @property
     def cmd_id(self):
@@ -201,6 +239,21 @@ class Purifier:
             val = payload.get(field)
             if val not in (None, "", "null"):
                 self.state[key] = val
+
+        # byte[4] of contentData packs 3 toggle bits as a 4-bit value:
+        # bit2=AI light (night light), bit1=AI/Intelligent sleep, bit0=child lock
+        if content:
+            try:
+                raw_bytes = bytes.fromhex(content)
+                bits = f"{raw_bytes[4]:04b}"
+                self.ai_light_state = int(bits[1])
+                self.ai_sleep_state = int(bits[2])
+                self.lock_state = int(bits[3])
+                self.state["ai_light"] = "ON" if self.ai_light_state else "OFF"
+                self.state["ai_sleep"] = "ON" if self.ai_sleep_state else "OFF"
+                self.state["child_lock"] = "ON" if self.lock_state else "OFF"
+            except Exception as e:  # noqa: BLE001
+                log.debug("could not parse toggle bits from %r: %s", content, e)
 
 
 class Bridge:
@@ -318,6 +371,25 @@ class Bridge:
         self.ha.publish(f"{HA_DISCOVERY_PREFIX}/fan/{p.unique_id}/config",
                          json.dumps(fan_cfg), retain=True)
 
+        for key, name, icon in (
+            ("ai_sleep", "Intelligent Sleep", "mdi:power-sleep"),
+            ("ai_light", "Night Light", "mdi:lightbulb-night"),
+            ("child_lock", "Child Lock", "mdi:lock"),
+        ):
+            switch_cfg = {
+                "name": f"{p.name} {name}",
+                "unique_id": f"{p.unique_id}_{key}",
+                "state_topic": f"{base}/{key}/state",
+                "command_topic": f"{base}/set/{key}",
+                "payload_on": "ON",
+                "payload_off": "OFF",
+                "icon": icon,
+                "availability_topic": f"{base}/available",
+                "device": device,
+            }
+            self.ha.publish(f"{HA_DISCOVERY_PREFIX}/switch/{p.unique_id}_{key}/config",
+                             json.dumps(switch_cfg), retain=True)
+
         for key, name, unit, device_class in (
             ("pm25", "PM2.5", "µg/m³", "pm25"),
             ("temperature", "Temperature", "°C", "temperature"),
@@ -346,7 +418,8 @@ class Bridge:
         self.ha.publish(f"{base}/available", "online" if s["online"] else "offline", retain=True)
         if s["power"] is not None:
             self.ha.publish(f"{base}/power/state", s["power"], retain=True)
-        for key in ("pm25", "temperature", "humidity", "formaldehyde", "battery"):
+        for key in ("pm25", "temperature", "humidity", "formaldehyde", "battery",
+                    "ai_sleep", "ai_light", "child_lock"):
             if s[key] is not None:
                 self.ha.publish(f"{base}/{key}/state", s[key], retain=True)
 
@@ -376,6 +449,29 @@ class Bridge:
                 "order": "sendSpeed", "paramCode": code, "productId": p.product_id,
             }
             self._publish_cloud_command(p, TOPIC_CHANGE_GEAR, body)
+        elif what in ("ai_sleep", "ai_light", "child_lock"):
+            turn_on = (value == "ON")
+            order = {
+                "ai_sleep": "sendSmartSleep",
+                "ai_light": "sendLighting",
+                "child_lock": "sendChildrenLock",
+            }[what]
+            param_code = p.build_smart_paramcode(what, turn_on)
+            body = {
+                "deviceNo": p.device_no, "language": "en", "openId": p.factory_id,
+                "order": order, "paramCode": param_code, "productId": p.product_id,
+            }
+            self._publish_cloud_command(p, TOPIC_SWITCH, body)
+            # Update our local bit state + HA right away; the device's own
+            # next sendPm report will reconfirm/correct it shortly after.
+            if what == "ai_sleep":
+                p.ai_sleep_state = 1 if turn_on else 0
+            elif what == "ai_light":
+                p.ai_light_state = 1 if turn_on else 0
+            else:
+                p.lock_state = 1 if turn_on else 0
+            p.state[what] = "ON" if turn_on else "OFF"
+            self._publish_ha_state(p)
         elif what == "speed":
             # value: 1..N -> sent as two-digit hex, e.g. "01"
             try:
