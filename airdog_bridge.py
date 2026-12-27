@@ -179,6 +179,16 @@ class Purifier:
         self.ai_sleep_state = 0
         self.lock_state = 0
 
+        # Number of manual wind-speed levels. Taken from the app's own
+        # per-model lookup (PurifierControlActivity.getDeviceInfo).
+        dvc_model = raw.get("dvcModel", "") or ""
+        if "JY300" in dvc_model:
+            self.max_speed = 3
+        elif "X5" in dvc_model or "MINI" in dvc_model:
+            self.max_speed = 4
+        else:
+            self.max_speed = 5
+
         self.state = {
             "power": None,       # "ON"/"OFF"
             "online": None,
@@ -190,6 +200,8 @@ class Purifier:
             "ai_sleep": None,    # "ON"/"OFF" - Intelligent/Smart Sleep
             "ai_light": None,    # "ON"/"OFF" - night light
             "child_lock": None,  # "ON"/"OFF"
+            "preset_mode": None,  # "auto" / "sleep" / None (manual speed)
+            "percentage": None,   # 1..max_speed when not on a preset
         }
 
     def build_smart_paramcode(self, which: str, turn_on: bool):
@@ -239,6 +251,24 @@ class Purifier:
             val = payload.get(field)
             if val not in (None, "", "null"):
                 self.state[key] = val
+
+        # byte[3] of contentData: 10=auto, 11=sleep gear, else=manual speed
+        # level (1..max_speed).
+        if content:
+            try:
+                raw_bytes = bytes.fromhex(content)
+                gear = raw_bytes[3]
+                if gear == 10:
+                    self.state["preset_mode"] = "auto"
+                    self.state["percentage"] = None
+                elif gear == 11:
+                    self.state["preset_mode"] = "sleep"
+                    self.state["percentage"] = None
+                else:
+                    self.state["preset_mode"] = None
+                    self.state["percentage"] = gear
+            except Exception as e:  # noqa: BLE001
+                log.debug("could not parse gear byte from %r: %s", content, e)
 
         # byte[4] of contentData packs 3 toggle bits as a 4-bit value:
         # bit2=AI light (night light), bit1=AI/Intelligent sleep, bit0=child lock
@@ -371,6 +401,10 @@ class Bridge:
             "preset_mode_state_topic": f"{base}/preset/state",
             "preset_mode_command_topic": f"{base}/set/preset",
             "preset_modes": [PRESET_AUTO, PRESET_SLEEP],
+            "percentage_command_topic": f"{base}/set/percentage",
+            "percentage_state_topic": f"{base}/percentage/state",
+            "speed_range_min": 1,
+            "speed_range_max": p.max_speed,
             "availability_topic": f"{base}/available",
             "device": device,
         }
@@ -428,6 +462,14 @@ class Bridge:
                     "ai_sleep", "ai_light", "child_lock"):
             if s[key] is not None:
                 self.ha.publish(f"{base}/{key}/state", s[key], retain=True)
+        if s["preset_mode"] is not None:
+            self.ha.publish(f"{base}/preset/state", s["preset_mode"], retain=True)
+        # percentage/state must always get something concrete: HA's MQTT
+        # fan needs a value in range even while on a preset, so fall back
+        # to 0 rather than leaving the slider stuck on a stale number.
+        self.ha.publish(f"{base}/percentage/state",
+                         s["percentage"] if s["percentage"] is not None else 0,
+                         retain=True)
 
     def _ha_on_message(self, client, userdata, msg):
         # topic: airdog/<unique_id>/set/<what>
@@ -455,6 +497,9 @@ class Bridge:
                 "order": "sendSpeed", "paramCode": code, "productId": p.product_id,
             }
             self._publish_cloud_command(p, TOPIC_CHANGE_GEAR, body)
+            p.state["preset_mode"] = value
+            p.state["percentage"] = None
+            self._publish_ha_state(p)
         elif what in ("ai_sleep", "ai_light", "child_lock"):
             turn_on = (value == "ON")
             param_code = p.build_smart_paramcode(what, turn_on)
@@ -480,6 +525,22 @@ class Bridge:
             else:
                 p.lock_state = 1 if turn_on else 0
             p.state[what] = "ON" if turn_on else "OFF"
+            self._publish_ha_state(p)
+        elif what == "percentage":
+            # With speed_range_min/max set, HA's MQTT fan sends the raw
+            # step number here (1..max_speed), not a 0-100 percentage.
+            try:
+                level = int(round(float(value)))
+            except ValueError:
+                return
+            level = max(1, min(p.max_speed, level))
+            body = {
+                "deviceNo": p.device_no, "language": "en", "openId": p.factory_id,
+                "order": "sendSpeed", "paramCode": f"{level:02X}", "productId": p.product_id,
+            }
+            self._publish_cloud_command(p, TOPIC_CHANGE_GEAR, body)
+            p.state["preset_mode"] = None
+            p.state["percentage"] = level
             self._publish_ha_state(p)
         elif what == "speed":
             # value: 1..N -> sent as two-digit hex, e.g. "01"
