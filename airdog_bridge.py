@@ -252,6 +252,12 @@ class Purifier:
                 self.state["ai_light"] = "ON" if self.ai_light_state else "OFF"
                 self.state["ai_sleep"] = "ON" if self.ai_sleep_state else "OFF"
                 self.state["child_lock"] = "ON" if self.lock_state else "OFF"
+                log.info(
+                    "Device reported toggle bits: ai_light=%s ai_sleep=%s "
+                    "child_lock=%s power=%s (byte4=%r)",
+                    self.state["ai_light"], self.state["ai_sleep"],
+                    self.state["child_lock"], self.state["power"], raw_bytes[4],
+                )
             except Exception as e:  # noqa: BLE001
                 log.debug("could not parse toggle bits from %r: %s", content, e)
 
