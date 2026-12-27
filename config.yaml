@@ -2,13 +2,9 @@ name: "Airdog Purifier MQTT Bridge"
 version: "1.0.0"
 slug: "airdog_mqtt_bridge"
 description: "Bridges Airdog/Beiang cloud (login + MQTT) air purifiers into Home Assistant via MQTT Discovery"
-url: ""
 arch:
   - aarch64
   - amd64
-  - armv7
-  - armhf
-  - i386
 init: false
 startup: services
 boot: auto
