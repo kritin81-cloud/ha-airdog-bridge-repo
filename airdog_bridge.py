@@ -71,24 +71,11 @@ LOGIN_URL = f"{API_BASE}:9011/challenger/app/login/appId/A0I000I000I00100"
 USERDEVICE_URL = f"{API_BASE}:9001/columbia/app/getUserDevice"
 
 TOPIC_SWITCH = "purifier/app/switch/{id}"
-TOPIC_CHANGE_GEAR = "purifier/app/changeSpeed/{id}"
 TOPIC_RESET_CLEAN = "purifier/app/resetClean/{id}"
 TOPIC_SEND_PM = "purifier/server/app/sendPm/{id}"
 TOPIC_OFFLINE = "purifier/server/app/dvcOfflineReply/{id}"
 
 HA_DISCOVERY_PREFIX = "homeassistant"
-
-# Gear ("paramCode") values used by changeSpeed, taken from the app:
-GEAR_AUTO = "0A"
-GEAR_SLEEP = "0B"
-# Any other value ("01".."0x..") is a manual wind-speed level; the app
-# sends the level as a two-digit hex string, e.g. "01","02","03"...
-PRESET_AUTO = "auto"
-PRESET_SLEEP = "sleep"
-# Shown/selected whenever wind speed is set manually (not via Auto/Sleep).
-# Being a real, distinct entry in preset_modes (not an empty/None state)
-# makes HA's UI reliably show Auto as unselected and re-clickable.
-PRESET_MANUAL = "manual"
 
 
 def md5_upper(s: str) -> str:
@@ -119,8 +106,6 @@ class AirdogAccount:
         data = r.json()
         log.debug("login response: %s", data)
         if str(data.get("code")) not in ("0", "200", "success", "None"):
-            # The app's success code varies by server build; log loudly
-            # instead of crashing so you can see the raw response.
             log.warning("Login response code=%s msg=%s", data.get("code"), data.get("msg"))
         self.token = data.get("token")
         self.user_id = data.get("id") or data.get("userId")
@@ -130,18 +115,11 @@ class AirdogAccount:
         log.info("Logged in. userId=%s userNo=%s", self.user_id, self.user_no)
 
     def get_devices(self):
-        # The app builds this URL as:
-        #   USERDEVICE_URL + "/appId/A0I000I000I00100/token/" + token
-        # and sends the *userNo* (not the numeric login id) as "userId" in
-        # the JSON body. Both quirks are taken straight from the app's code.
         url = f"{USERDEVICE_URL}/appId/A0I000I000I00100/token/{self.token}"
         body = {"userId": self.user_no}
         r = requests.post(url, json=body, timeout=15)
         r.raise_for_status()
         data = r.json()
-        # Logged at INFO (not debug) on purpose: the exact shape of this
-        # response is reverse-engineered and may vary. Check this log line
-        # if device discovery ever breaks.
         log.info("Raw device list response: %s", data)
 
         devices = data.get("data")
@@ -168,30 +146,12 @@ class Purifier:
         self.name = raw.get("deviceName") or f"Airdog {self.device_no}"
         self.product_id = raw.get("productId", "")
         self.factory_id = raw.get("factoryId", "")
-        # MQTT discovery topics only allow [a-zA-Z0-9_-], but deviceNo is
-        # often a MAC address like "D0:BA:E4:BB:83:95" - sanitize it for use
-        # in topic/unique_id strings. The *cloud* topics (TOPIC_SEND_PM etc.)
-        # still use the raw self.device_no, unaffected by this.
         safe_device_no = re.sub(r"[^a-zA-Z0-9_-]", "_", self.device_no)
         self.unique_id = f"airdog_{safe_device_no}"
 
-        # Current on/off bits for the 3 toggles packed into contentData
-        # byte[4] (see apply_mqtt_payload). Needed because sending a new
-        # paramCode requires specifying the state of *all three* bits at
-        # once, not just the one being changed.
         self.ai_light_state = 0
         self.ai_sleep_state = 0
         self.lock_state = 0
-
-        # Number of manual wind-speed levels. Taken from the app's own
-        # per-model lookup (PurifierControlActivity.getDeviceInfo).
-        dvc_model = raw.get("dvcModel", "") or ""
-        if "JY300" in dvc_model:
-            self.max_speed = 3
-        elif "X5" in dvc_model or "MINI" in dvc_model:
-            self.max_speed = 4
-        else:
-            self.max_speed = 5
 
         self.state = {
             "power": None,       # "ON"/"OFF"
@@ -204,8 +164,6 @@ class Purifier:
             "ai_sleep": None,    # "ON"/"OFF" - Intelligent/Smart Sleep
             "ai_light": None,    # "ON"/"OFF" - night light
             "child_lock": None,  # "ON"/"OFF"
-            "preset_mode": None,  # "auto" / "sleep" / None (manual speed)
-            "percentage": None,   # 1..max_speed when not on a preset
         }
 
     def build_smart_paramcode(self, which: str, turn_on: bool):
@@ -255,24 +213,6 @@ class Purifier:
             val = payload.get(field)
             if val not in (None, "", "null"):
                 self.state[key] = val
-
-        # byte[3] of contentData: 10=auto, 11=sleep gear, else=manual speed
-        # level (1..max_speed).
-        if content:
-            try:
-                raw_bytes = bytes.fromhex(content)
-                gear = raw_bytes[3]
-                if gear == 10:
-                    self.state["preset_mode"] = "auto"
-                    self.state["percentage"] = None
-                elif gear == 11:
-                    self.state["preset_mode"] = "sleep"
-                    self.state["percentage"] = None
-                else:
-                    self.state["preset_mode"] = PRESET_MANUAL
-                    self.state["percentage"] = gear
-            except Exception as e:  # noqa: BLE001
-                log.debug("could not parse gear byte from %r: %s", content, e)
 
         # byte[4] of contentData packs 3 toggle bits as a 4-bit value:
         # bit2=AI light (night light), bit1=AI/Intelligent sleep, bit0=child lock
@@ -336,7 +276,6 @@ class Bridge:
             time.sleep(POLL_INTERVAL)
 
     def _reauth_loop(self):
-        # Re-login periodically in case the vendor token/session expires.
         while True:
             time.sleep(6 * 3600)
             try:
@@ -395,6 +334,7 @@ class Bridge:
         }
         base = f"airdog/{p.unique_id}"
 
+        # Just a plain on/off fan now - no preset modes, no speed control.
         fan_cfg = {
             "name": p.name,
             "unique_id": f"{p.unique_id}_fan",
@@ -402,13 +342,6 @@ class Bridge:
             "command_topic": f"{base}/set/power",
             "payload_on": "ON",
             "payload_off": "OFF",
-            "preset_mode_state_topic": f"{base}/preset/state",
-            "preset_mode_command_topic": f"{base}/set/preset",
-            "preset_modes": [PRESET_AUTO, PRESET_SLEEP, PRESET_MANUAL],
-            "percentage_command_topic": f"{base}/set/percentage",
-            "percentage_state_topic": f"{base}/percentage/state",
-            "speed_range_min": 1,
-            "speed_range_max": p.max_speed,
             "availability_topic": f"{base}/available",
             "device": device,
         }
@@ -466,18 +399,7 @@ class Bridge:
                     "ai_sleep", "ai_light", "child_lock"):
             if s[key] is not None:
                 self.ha.publish(f"{base}/{key}/state", s[key], retain=True)
-        # Always publish this, so HA's UI actually shows "Manual" instead
-        # of a stale "Auto"/"Sleep" highlight when switching to a manual
-        # speed - otherwise HA thinks that old preset is still active and
-        # ignores a later click on the same (still-highlighted) chip.
-        self.ha.publish(f"{base}/preset/state",
-                         s["preset_mode"] or PRESET_MANUAL, retain=True)
-        # percentage/state must always get something concrete: HA's MQTT
-        # fan needs a value in range even while on a preset, so fall back
-        # to 0 rather than leaving the slider stuck on a stale number.
-        self.ha.publish(f"{base}/percentage/state",
-                         s["percentage"] if s["percentage"] is not None else 0,
-                         retain=True)
+
 
     def _ha_on_message(self, client, userdata, msg):
         # topic: airdog/<unique_id>/set/<what>
@@ -498,24 +420,6 @@ class Bridge:
                 "productId": p.product_id,
             }
             self._publish_cloud_command(p, TOPIC_SWITCH, body)
-        elif what == "preset":
-            if value == PRESET_MANUAL:
-                # "Manual" is just a status label shown while on a manual
-                # speed - it isn't itself a command the device understands
-                # (there's no single speed implied), so there's nothing to
-                # send. Re-publish current state so the UI doesn't get
-                # stuck showing it as a pending selection.
-                self._publish_ha_state(p)
-                return
-            code = GEAR_AUTO if value == PRESET_AUTO else GEAR_SLEEP
-            body = {
-                "deviceNo": p.device_no, "language": "en", "openId": p.factory_id,
-                "order": "sendSpeed", "paramCode": code, "productId": p.product_id,
-            }
-            self._publish_cloud_command(p, TOPIC_CHANGE_GEAR, body)
-            p.state["preset_mode"] = value
-            p.state["percentage"] = None
-            self._publish_ha_state(p)
         elif what in ("ai_sleep", "ai_light", "child_lock"):
             turn_on = (value == "ON")
             param_code = p.build_smart_paramcode(what, turn_on)
@@ -523,17 +427,13 @@ class Bridge:
             # of these toggles (sleep/light/lock) - it's apparently a
             # copy-paste leftover in the original app. The device tells
             # what actually changed purely from the paramCode bits, not
-            # from "order". Sending "sendSmartSleep"/"sendLighting" here
-            # (matching the button's real meaning) gets silently ignored
-            # by the device - only the literal string below is accepted.
+            # from "order".
             body = {
                 "deviceNo": p.device_no, "language": "en", "openId": p.factory_id,
                 "order": "sendChildrenLock", "paramCode": param_code,
                 "productId": p.product_id,
             }
             self._publish_cloud_command(p, TOPIC_SWITCH, body)
-            # Update our local bit state + HA right away; the device's own
-            # next sendPm report will reconfirm/correct it shortly after.
             if what == "ai_sleep":
                 p.ai_sleep_state = 1 if turn_on else 0
             elif what == "ai_light":
@@ -542,34 +442,6 @@ class Bridge:
                 p.lock_state = 1 if turn_on else 0
             p.state[what] = "ON" if turn_on else "OFF"
             self._publish_ha_state(p)
-        elif what == "percentage":
-            # With speed_range_min/max set, HA's MQTT fan sends the raw
-            # step number here (1..max_speed), not a 0-100 percentage.
-            try:
-                level = int(round(float(value)))
-            except ValueError:
-                return
-            level = max(1, min(p.max_speed, level))
-            body = {
-                "deviceNo": p.device_no, "language": "en", "openId": p.factory_id,
-                "order": "sendSpeed", "paramCode": f"{level:02X}", "productId": p.product_id,
-            }
-            self._publish_cloud_command(p, TOPIC_CHANGE_GEAR, body)
-            p.state["preset_mode"] = PRESET_MANUAL
-            p.state["percentage"] = level
-            self._publish_ha_state(p)
-        elif what == "speed":
-            # value: 1..N -> sent as two-digit hex, e.g. "01"
-            try:
-                level = int(value)
-                code = f"{level:02X}"
-            except ValueError:
-                return
-            body = {
-                "deviceNo": p.device_no, "language": "en", "openId": p.factory_id,
-                "order": "sendSpeed", "paramCode": code, "productId": p.product_id,
-            }
-            self._publish_cloud_command(p, TOPIC_CHANGE_GEAR, body)
 
 
 if __name__ == "__main__":
